@@ -39,6 +39,33 @@ pub fn version_id(index: &Value, name: &str, code: i64) -> String {
     }
 }
 
+pub const TABLES: &str = "tables";
+pub const TABLE_MIME: &str = "text/tab-separated-values; charset=utf-8";
+
+pub fn table_key(version: &str) -> String {
+    key_in(version, "info/info.csv")
+}
+
+pub fn table_version(index: &Value, name: &str, code: i64) -> String {
+    let listed = versions(index).iter().any(|v| v == name);
+    if listed && index["codes"][name].as_i64().is_none() {
+        name.to_string()
+    } else {
+        version_id(index, name, code)
+    }
+}
+
+pub fn has_table(index: &Value, version: &str) -> bool {
+    index[TABLES][version]["key"].is_string()
+}
+
+pub fn record_table(index: &mut Value, version: &str, code: i64, at: u64) {
+    if !index[TABLES].is_object() {
+        index[TABLES] = json!({});
+    }
+    index[TABLES][version] = json!({ "code": code, "key": table_key(version), "at": at });
+}
+
 /// A recorded build with a higher code than `code`
 pub fn newer_than(index: &Value, code: i64) -> Option<String> {
     index["codes"]
@@ -346,6 +373,26 @@ pub fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_a_song_table_per_version() {
+        let mut index = json!({
+            "versions": ["4.0.1", "4.0.1.1"],
+            "codes": { "4.0.1.1": 159 },
+        });
+        assert_eq!(table_version(&index, "4.0.1", 157), "4.0.1");
+        assert_eq!(table_version(&index, "4.0.1.1", 159), "4.0.1.1");
+        assert_eq!(table_version(&index, "4.0.1.1", 160), "4.0.1.1-160");
+        assert_eq!(table_version(&index, "4.0.2", 161), "4.0.2");
+        assert!(!has_table(&index, "4.0.1.1"));
+        record_table(&mut index, "4.0.1.1", 159, 1_760_000_000);
+        assert!(has_table(&index, "4.0.1.1"));
+        assert_eq!(
+            index[TABLES]["4.0.1.1"],
+            json!({ "code": 159, "key": "history/4.0.1.1/info/info.csv", "at": 1_760_000_000u64 })
+        );
+        assert_eq!(versions(&index), ["4.0.1", "4.0.1.1"]);
+    }
 
     fn chart(label: &str, notes: usize) -> EraChart {
         EraChart {

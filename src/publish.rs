@@ -351,6 +351,11 @@ pub fn publish(
         remote.as_ref(),
         &history_mode,
     )?;
+    if history_mode != "off" && history_mode != "report" {
+        if let Err(err) = save_table_with(&creds, &pacer, output) {
+            eprintln!("history: song table not saved: {err}");
+        }
+    }
     let manifest = Mutex::new(Manifest::load(manifest_path, &creds));
     let uploader = Uploader {
         creds: &creds,
@@ -841,6 +846,42 @@ fn keep_history(
     Ok(())
 }
 
+pub fn save_table(output: &Path) -> Result<(), String> {
+    let creds = Creds::from_env()?;
+    let pacer = Pacer::from_env();
+    save_table_with(&creds, &pacer, output)
+}
+
+fn save_table_with(creds: &Creds, pacer: &Pacer, output: &Path) -> Result<(), String> {
+    let (name, code) = build_of(output);
+    if name.is_empty() {
+        return Err("this output has no version name".into());
+    }
+    let Some(mut index) = load_index(creds, pacer)? else {
+        return Ok(());
+    };
+    let version = history::table_version(&index, &name, code);
+    if history::has_table(&index, &version) {
+        return Ok(());
+    }
+    put_table(creds, pacer, output, &version)?;
+    history::record_table(&mut index, &version, code, crate::job::now_secs());
+    save_index(creds, pacer, &index)?;
+    eprintln!("history: saved the song table of {version}");
+    Ok(())
+}
+
+fn put_table(creds: &Creds, pacer: &Pacer, output: &Path, version: &str) -> Result<(), String> {
+    let csv = info_csv(&output.join("info/songs.json"))?;
+    pacer.wait();
+    put_bytes(
+        creds,
+        csv.as_bytes(),
+        &history::table_key(version),
+        history::TABLE_MIME,
+    )
+}
+
 /// A build that never went through in order (TapTap replaced it first): its charts become a version of their own between
 /// the recorded builds around its code. Writes only under history/; the main tree keeps serving the newest build
 pub fn insert_build(output: &Path, dry_run: bool) -> Result<(), String> {
@@ -1004,7 +1045,9 @@ pub fn insert_build(output: &Path, dry_run: bool) -> Result<(), String> {
         )?;
         eprintln!("history: kept {chart_key} under {}/{x}/", history::PREFIX);
     }
+    put_table(&creds, &pacer, output, &x)?;
     history::insert(&mut index, pos, &x, code, &placements);
+    history::record_table(&mut index, &x, code, crate::job::now_secs());
     save_index(&creds, &pacer, &index)?;
     eprintln!("history: wrote {} with {x}", history::INDEX);
     Ok(())

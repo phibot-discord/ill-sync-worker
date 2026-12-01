@@ -36,6 +36,10 @@ retry finds the build done. New songs are recorded from their first build. A bui
 under another code is `<name>-<code>` (`codes` in the index holds each build's code). Nothing under `history/` is ever
 deleted.
 
+Each build's song table (the `info.csv` it publishes: constants, charters, composers) is also kept as
+`history/<version>/info/info.csv` and listed under `tables` in the index, so the site can diff any two versions. Builds from
+before this was added can be filled in from their archived APK: `phi-unpackd --save-table <apk> <code> <name>`.
+
 ## Builds TapTap replaces
 
 When a new build appears while the previous one never finished, the previous APK is kept and queued (`pending` in

@@ -70,6 +70,29 @@ fn main() {
         }
         return;
     }
+    if let Some(at) = args.iter().position(|arg| arg == "--save-table") {
+        let arg = |n: usize| args.get(at + n).cloned().unwrap_or_default();
+        let paths = Paths::from_env();
+        let _lock = match paths.try_lock() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                eprintln!("another unpack is running");
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("lock failed: {err}");
+                std::process::exit(1);
+            }
+        };
+        let out = paths.root.join("table").join(arg(2));
+        let done = phi_unpackd::extract::export(arg(1).as_ref(), &out, &arg(2), &arg(3))
+            .and_then(|_| phi_unpackd::publish::save_table(&out));
+        if let Err(err) = done {
+            eprintln!("save table failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(at) = args.iter().position(|arg| arg == "--history-report") {
         let out = args.get(at + 1).cloned().unwrap_or_default();
         if let Err(err) = phi_unpackd::publish::history_report(out.as_ref()) {
