@@ -42,6 +42,7 @@ pub struct Canon {
 fn num(v: &Value) -> f64 {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|x| x.is_finite())
         .unwrap_or(0.0)
 }
 
@@ -73,14 +74,14 @@ fn segments(kind: usize, events: &Value, fmt: i64, unit: f64, horizon: f64) -> V
         .map(|a| a.iter().collect())
         .unwrap_or_default();
     list.sort_by(|x, y| {
-        (num(&x["startTime"]), num(&x["endTime"]))
-            .partial_cmp(&(num(&y["startTime"]), num(&y["endTime"])))
-            .unwrap_or(std::cmp::Ordering::Equal)
+        num(&x["startTime"])
+            .total_cmp(&num(&y["startTime"]))
+            .then_with(|| num(&x["endTime"]).total_cmp(&num(&y["endTime"])))
     });
     let mut segs = Vec::new();
     for e in list {
         let (mut start, mut end) = (num(&e["startTime"]) * unit, num(&e["endTime"]) * unit);
-        if end <= start || end <= 0.0 || start >= horizon {
+        if !start.is_finite() || !end.is_finite() || end <= start || end <= 0.0 || start >= horizon {
             continue;
         }
         let (mut a, mut b) = dims(kind, e, fmt);
@@ -197,7 +198,7 @@ fn same_events(a: &[Seg], b: &[Seg], tol: f64, horizon: f64, modulo: Option<f64>
         .flat_map(|s| [s.start, s.end])
         .chain([0.0, horizon])
         .collect();
-    points.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    points.sort_by(f64::total_cmp);
     points.dedup();
     for w in points.windows(2) {
         let (p, q) = (w[0], w[1]);
@@ -211,7 +212,7 @@ fn same_events(a: &[Seg], b: &[Seg], tol: f64, horizon: f64, modulo: Option<f64>
                     d %= m;
                     d = d.min(m - d);
                 }
-                if d > tol {
+                if !(d <= tol) {
                     return false;
                 }
             }
@@ -229,11 +230,7 @@ fn same_notes(a: &[Note], b: &[Note]) -> bool {
         pool.entry((n.side, n.kind)).or_default().push(n);
     }
     for list in pool.values_mut() {
-        list.sort_by(|x, y| {
-            x.time
-                .partial_cmp(&y.time)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        list.sort_by(|x, y| x.time.total_cmp(&y.time));
     }
     let mut used: std::collections::HashSet<(u8, i64, usize)> = Default::default();
     for x in a {

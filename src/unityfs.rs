@@ -20,9 +20,17 @@ fn u64be(buf: &[u8], i: usize) -> Result<(u64, usize), String> {
     Ok((u64::from_be_bytes(b.try_into().unwrap()), i + 8))
 }
 
+const MAX_BLOCK_INFO: usize = 64 * 1024 * 1024;
+const MAX_ARCHIVE_RAW: usize = 2 * 1024 * 1024 * 1024;
+const MAX_BLOCKS: usize = 1_000_000;
+const MAX_NODES: usize = 1_000_000;
+
 /// LZ4 block stream, the same framing UnityFS uses for both lz4 and lz4hc
 pub fn lz4_block(src: &[u8], usize_out: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(usize_out);
+    if usize_out > MAX_ARCHIVE_RAW {
+        return Err("lz4 output too large".into());
+    }
+    let mut out = Vec::with_capacity(usize_out.min(src.len().saturating_mul(255)));
     lz4_block_into(src, usize_out, &mut out)?;
     Ok(out)
 }
@@ -31,7 +39,10 @@ pub fn lz4_block(src: &[u8], usize_out: usize) -> Result<Vec<u8>, String> {
 /// start of this block, which is how UnityFS writes them (blocks are independent)
 pub fn lz4_block_into(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), String> {
     let base = out.len();
-    let end = base + size;
+    let end = base.checked_add(size).ok_or("lz4 size overflow")?;
+    if end > MAX_ARCHIVE_RAW {
+        return Err("lz4 output too large".into());
+    }
     // LZ4 expands at most ~255x, so a corrupt size field cannot make this reserve gigabytes
     out.reserve(size.min(src.len().saturating_mul(255)));
     let mut p = 0;
@@ -43,13 +54,13 @@ pub fn lz4_block_into(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), 
             loop {
                 let b = *src.get(p).ok_or("lz4 truncated")? as usize;
                 p += 1;
-                lit += b;
+                lit = lit.checked_add(b).ok_or("lz4 literal overflow")?;
                 if b != 255 {
                     break;
                 }
             }
         }
-        let lit_end = p + lit;
+        let lit_end = p.checked_add(lit).ok_or("lz4 literal overrun")?;
         if lit_end > src.len() {
             return Err("lz4 literal overrun".into());
         }
@@ -69,7 +80,7 @@ pub fn lz4_block_into(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), 
             loop {
                 let b = *src.get(p).ok_or("lz4 truncated")? as usize;
                 p += 1;
-                match_len += b;
+                match_len = match_len.checked_add(b).ok_or("lz4 match overflow")?;
                 if b != 255 {
                     break;
                 }
@@ -165,15 +176,26 @@ fn parse_archive(data: &[u8]) -> Result<Archive, String> {
     } else {
         i
     };
-    let info_comp = data
-        .get(info_at..info_at + csize as usize)
+    let info_end = info_at
+        .checked_add(csize as usize)
         .ok_or("unityfs block info truncated")?;
-    let mut info = Vec::with_capacity(usize_info as usize);
+    let info_comp = data
+        .get(info_at..info_end)
+        .ok_or("unityfs block info truncated")?;
+    if usize_info as usize > MAX_BLOCK_INFO {
+        return Err("unityfs block info too large".into());
+    }
+    let mut info = Vec::with_capacity(
+        (usize_info as usize).min((csize as usize).saturating_mul(255)),
+    );
     block_into(info_comp, flags & 0x3f, usize_info as usize, &mut info)?;
     let mut o = 16;
     let (nb, n) = u32be(&info, o)?;
     o = n;
-    let mut blocks = Vec::with_capacity(nb as usize);
+    if (nb as usize) > MAX_BLOCKS {
+        return Err("unityfs too many blocks".into());
+    }
+    let mut blocks = Vec::with_capacity((nb as usize).min(info.len() / 10));
     for _ in 0..nb {
         let (uncomp, n) = u32be(&info, o)?;
         o = n;
@@ -190,7 +212,10 @@ fn parse_archive(data: &[u8]) -> Result<Archive, String> {
     }
     let (nn, n) = u32be(&info, o)?;
     o = n;
-    let mut nodes = Vec::with_capacity(nn as usize);
+    if (nn as usize) > MAX_NODES {
+        return Err("unityfs too many nodes".into());
+    }
+    let mut nodes = Vec::with_capacity((nn as usize).min(info.len() / 21));
     for _ in 0..nn {
         let (off, n) = u64be(&info, o)?;
         o = n;
@@ -200,14 +225,15 @@ fn parse_archive(data: &[u8]) -> Result<Archive, String> {
         o = n;
         let (name, n) = cstr(&info, o)?;
         o = n;
-        nodes.push((name, off as usize, sz as usize));
+        let off = usize::try_from(off).map_err(|_| "unityfs node offset")?;
+        let sz = usize::try_from(sz).map_err(|_| "unityfs node size")?;
+        nodes.push((name, off, sz));
     }
-    let mut data_off = if flags & 0x80 != 0 {
-        i
-    } else {
-        info_at + csize as usize
-    };
-    data_off = (data_off + 15) & !15;
+    let data_off = if flags & 0x80 != 0 { i } else { info_end };
+    let data_off = data_off
+        .checked_add(15)
+        .map(|v| v & !15)
+        .ok_or("unityfs data offset overflow")?;
     Ok(Archive {
         blocks,
         nodes,
@@ -216,6 +242,9 @@ fn parse_archive(data: &[u8]) -> Result<Archive, String> {
 }
 
 fn inflate_until(data: &[u8], archive: &Archive, need: usize) -> Result<Vec<u8>, String> {
+    if need > MAX_ARCHIVE_RAW {
+        return Err("unityfs target too large".into());
+    }
     // Size the buffer once from the block table (capped so a corrupt header cannot reserve gigabytes)
     let mut total = 0usize;
     for (uncomp, _, _) in &archive.blocks {
@@ -224,13 +253,21 @@ fn inflate_until(data: &[u8], archive: &Archive, need: usize) -> Result<Vec<u8>,
             break;
         }
     }
-    let mut raw = Vec::with_capacity(total.min(1 << 30));
+    let mut raw = Vec::with_capacity(total.min(data.len().saturating_mul(255)).min(MAX_ARCHIVE_RAW));
     let mut p = archive.data_off;
     for (uncomp, comp, fl) in &archive.blocks {
-        let chunk = data
-            .get(p..p + *comp as usize)
+        let next_raw = raw
+            .len()
+            .checked_add(*uncomp as usize)
+            .ok_or("unityfs size overflow")?;
+        if next_raw > MAX_ARCHIVE_RAW {
+            return Err("unityfs archive too large".into());
+        }
+        let end = p
+            .checked_add(*comp as usize)
             .ok_or("unityfs data truncated")?;
-        p += *comp as usize;
+        let chunk = data.get(p..end).ok_or("unityfs data truncated")?;
+        p = end;
         block_into(chunk, u32::from(fl & 0x3f), *uncomp as usize, &mut raw)?;
         if need > 0 && raw.len() >= need {
             break;
@@ -246,7 +283,7 @@ pub fn read_named(data: &[u8], name: &str) -> Result<Vec<u8>, String> {
         .iter()
         .find(|(n, _, _)| n == name)
         .ok_or_else(|| format!("unityfs has no {name}"))?;
-    let need = off + sz;
+    let need = off.checked_add(*sz).ok_or("unityfs node size")?;
     let raw = inflate_until(data, &archive, need)?;
     raw.get(*off..need)
         .map(|b| b.to_vec())

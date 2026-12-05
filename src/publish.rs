@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -52,6 +52,9 @@ impl Creds {
             return Err(
                 "R2 upload needs CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, and CLOUDFLARE_KV_NAMESPACE_ID".into(),
             );
+        }
+        if token.contains(['\r', '\n', '\0']) {
+            return Err("CLOUDFLARE_API_TOKEN contains invalid control characters".into());
         }
         Ok(Self {
             account,
@@ -915,16 +918,6 @@ pub fn insert_build(output: &Path, dry_run: bool) -> Result<(), String> {
     let produced = level_charts(&charts);
     let folders = song_folders(&charts);
     let info = info_rows(&info_csv(&output.join("info/songs.json"))?);
-    let mut cache: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-    let mut fetch = |key: String| -> Result<Option<Vec<u8>>, String> {
-        if let Some(hit) = cache.get(&key) {
-            return Ok(hit.clone());
-        }
-        pacer.wait();
-        let got = get_object(&creds, &key)?;
-        cache.insert(key, got.clone());
-        Ok(got)
-    };
     let mut placements = Vec::new();
     let mut copies = Vec::new();
     for stem in folders.keys() {
@@ -940,6 +933,17 @@ pub fn insert_build(output: &Path, dry_run: bool) -> Result<(), String> {
             levels_x.insert(level);
             let now = fs::read(&chart.path).map_err(|e| e.to_string())?;
             let local = Published::of_file(&chart.path, chart.mime)?;
+            // Only cache fetched objects across next/prev for this single chart
+            let mut cache: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+            let mut fetch = |key: String| -> Result<Option<Vec<u8>>, String> {
+                if let Some(hit) = cache.get(&key) {
+                    return Ok(hit.clone());
+                }
+                pacer.wait();
+                let got = get_object(&creds, &key)?;
+                cache.insert(key, got.clone());
+                Ok(got)
+            };
             let mut matches = |version: &str| -> Result<Option<history::Source>, String> {
                 let source = history::source_at(&index, stem, level, version);
                 let bytes = match &source {
@@ -1176,10 +1180,11 @@ fn get_object(creds: &Creds, key: &str) -> Result<Option<Vec<u8>>, String> {
         encode(&creds.bucket),
         object_path(key),
     );
-    let tmp = scratch_file("get");
+    let tmp = ScratchFile::create("get")?;
+    let auth = auth_config(&creds.token)?;
     let out = Command::new("curl")
         .args([
-            "-sS",
+            "-sSg",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -1187,15 +1192,18 @@ fn get_object(creds: &Creds, key: &str) -> Result<Option<Vec<u8>>, String> {
             "--retry",
             "3",
         ])
-        .args(["-o", &tmp.to_string_lossy(), "-w", "%{http_code}"])
-        .args(["-H", &format!("Authorization: Bearer {}", creds.token)])
+        .arg("-o")
+        .arg(tmp.path())
+        .args(["-w", "%{http_code}"])
+        .arg("-K")
+        .arg(auth.path())
+        .arg("--")
         .arg(&url)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("curl: {e}"))?;
     let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let body = fs::read(&tmp);
-    let _ = fs::remove_file(&tmp);
+    let body = fs::read(tmp.path());
     match code.as_str() {
         "200" if out.status.success() => body.map(Some).map_err(|e| format!("get {key}: {e}")),
         "404" => Ok(None),
@@ -1207,20 +1215,73 @@ fn get_object(creds: &Creds, key: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn put_bytes(creds: &Creds, bytes: &[u8], key: &str, mime: &str) -> Result<(), String> {
-    let tmp = scratch_file("put");
-    fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let result = put_file(creds, &tmp, key, mime).map_err(|e| format!("{key}: {e}"));
-    let _ = fs::remove_file(&tmp);
-    result
+    let tmp = ScratchFile::create_with("put", bytes)?;
+    put_file(creds, tmp.path(), key, mime).map_err(|e| format!("{key}: {e}"))
 }
 
-fn scratch_file(kind: &str) -> PathBuf {
+struct ScratchFile {
+    path: PathBuf,
+}
+
+impl ScratchFile {
+    fn create(kind: &str) -> Result<Self, String> {
+        let (path, _file) = open_scratch(kind)?;
+        Ok(Self { path })
+    }
+
+    fn create_with(kind: &str, bytes: &[u8]) -> Result<Self, String> {
+        let (path, mut file) = open_scratch(kind)?;
+        let guard = Self { path };
+        file.write_all(bytes)
+            .map_err(|e| format!("{}: {e}", guard.path.display()))?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn open_scratch(kind: &str) -> Result<(PathBuf, File), String> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    std::env::temp_dir().join(format!(
-        "phi-unpackd-{kind}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let rand = RandomState::new().build_hasher().finish();
+        let path = dir.join(format!("phi-unpackd-{kind}-{pid}-{seq}-{rand:016x}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        }
+    }
+    Err("could not create temporary scratch file".into())
+}
+
+/// Write a 0600 curl `-K` config holding the Authorization header so the API token never appears in argv
+fn auth_config(token: &str) -> Result<ScratchFile, String> {
+    if token.contains(['\r', '\n', '\0']) {
+        return Err("CLOUDFLARE_API_TOKEN contains invalid control characters".into());
+    }
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!("header = \"Authorization: Bearer {escaped}\"\n");
+    ScratchFile::create_with("auth", body.as_bytes())
 }
 
 /// What publishing `output` would add to history/, against R2 as it is; uploads nothing
@@ -1402,9 +1463,10 @@ impl Pacer {
         let rps = std::env::var("UNPACK_PUBLISH_RPS")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(DEFAULT_RPS);
         let gap = if rps > 0.0 {
-            Duration::from_secs_f64(1.0 / rps)
+            Duration::try_from_secs_f64(1.0 / rps).unwrap_or(Duration::ZERO)
         } else {
             Duration::ZERO
         };
@@ -1492,9 +1554,10 @@ fn api_delete(creds: &Creds, key: &str) -> Result<(), String> {
         encode(&creds.bucket),
         object_path(key),
     );
+    let auth = auth_config(&creds.token)?;
     let out = Command::new("curl")
         .args([
-            "-sS",
+            "-sSg",
             "-o",
             "/dev/null",
             "-w",
@@ -1508,7 +1571,9 @@ fn api_delete(creds: &Creds, key: &str) -> Result<(), String> {
             "-X",
             "DELETE",
         ])
-        .args(["-H", &format!("Authorization: Bearer {}", creds.token)])
+        .arg("-K")
+        .arg(auth.path())
+        .arg("--")
         .arg(&url)
         .stdin(Stdio::null())
         .output()
@@ -1526,9 +1591,10 @@ fn api_delete(creds: &Creds, key: &str) -> Result<(), String> {
 
 /// GET from the Cloudflare API; curl retries timeouts, 429 and 5xx. Returns the body
 fn api_get(creds: &Creds, url: &str) -> Result<Vec<u8>, String> {
+    let auth = auth_config(&creds.token)?;
     let out = Command::new("curl")
         .args([
-            "-fsS",
+            "-fsSg",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -1536,7 +1602,9 @@ fn api_get(creds: &Creds, url: &str) -> Result<Vec<u8>, String> {
             "--retry",
             "3",
         ])
-        .args(["-H", &format!("Authorization: Bearer {}", creds.token)])
+        .arg("-K")
+        .arg(auth.path())
+        .arg("--")
         .arg(url)
         .stdin(Stdio::null())
         .output()
@@ -1556,7 +1624,7 @@ fn api_get(creds: &Creds, url: &str) -> Result<Vec<u8>, String> {
 /// it stalls (under 32 KiB/s for two minutes), so a video can take its time but a hung upload cannot
 /// hold the job
 const CURL_PUT: [&str; 14] = [
-    "-fsS",
+    "-fsSg",
     "--connect-timeout",
     "15",
     "--max-time",
@@ -1579,14 +1647,12 @@ fn put_file(creds: &Creds, path: &Path, key: &str, mime: &str) -> Result<(), Str
         encode(&creds.bucket),
         object_path(key),
     );
+    let auth = auth_config(&creds.token)?;
     let status = Command::new("curl")
         .args(CURL_PUT)
-        .args([
-            "-X",
-            "PUT",
-            "-H",
-            &format!("Authorization: Bearer {}", creds.token),
-        ])
+        .args(["-X", "PUT"])
+        .arg("-K")
+        .arg(auth.path())
         .args(["-H", &format!("Content-Type: {mime}")])
         .args(
             disposition(key)
@@ -1594,7 +1660,7 @@ fn put_file(creds: &Creds, path: &Path, key: &str, mime: &str) -> Result<(), Str
                 .into_iter()
                 .flatten(),
         )
-        .args(["--data-binary", &format!("@{}", path.display()), &url])
+        .args(["--data-binary", &format!("@{}", path.display()), "--", &url])
         .status()
         .map_err(|e| e.to_string())?;
     if status.success() {
@@ -1655,19 +1721,18 @@ fn put_kv(creds: &Creds, csv: &str, sha: &str) -> Result<(), String> {
     })
     .to_string();
     let url = kv_url(creds);
+    let auth = auth_config(&creds.token)?;
     let mut child = Command::new("curl")
         .args(CURL_PUT)
-        .args([
-            "-X",
-            "PUT",
-            "-H",
-            &format!("Authorization: Bearer {}", creds.token),
-        ])
+        .args(["-X", "PUT"])
+        .arg("-K")
+        .arg(auth.path())
         .args([
             "-H",
             "Content-Type: application/json",
             "--data-binary",
             "@-",
+            "--",
             &url,
         ])
         .stdin(Stdio::piped())

@@ -17,6 +17,21 @@ pub struct Apk {
     pub version_code: String,
 }
 
+/// Validate that a download URL is a clean `https://` URL with a host and no whitespace/control chars
+pub fn validate_download_url(url: &str) -> Result<(), String> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("apkUrl must be an https URL".into());
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty()
+        || url.len() > 4096
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err("invalid download url".into());
+    }
+    Ok(())
+}
+
 pub fn latest_apk() -> Result<Apk, String> {
     let uid = format!("{:x}", rand_u64());
     let x_ua = ua(&uid);
@@ -67,6 +82,7 @@ pub fn latest_apk() -> Result<Apk, String> {
     if download_url.is_empty() {
         return Err("taptap apk missing download url".into());
     }
+    validate_download_url(&download_url)?;
     Ok(Apk {
         download_url,
         version_name: apk["version_name"].as_str().unwrap_or("").to_string(),
@@ -81,7 +97,13 @@ fn curl_json(args: &[&str]) -> Result<Value, String> {
     let mut cmd = Command::new("curl");
     // The daemon answers the Worker only after this resolves, so a stalled TapTap must not hang it
     cmd.args([
-        "-fsS",
+        "-fsSg",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
         "--connect-timeout",
         "10",
         "--max-time",

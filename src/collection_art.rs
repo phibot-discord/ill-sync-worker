@@ -1,5 +1,6 @@
 use crate::collection::Item;
 use crate::cursor::Cursor;
+use crate::files::is_safe_segment;
 use crate::texture::{self, Texture};
 use crate::unity::{self, Assets};
 use crate::unityfs::Node;
@@ -95,7 +96,7 @@ pub fn tile_fields(object: &[u8]) -> Result<TileFields, String> {
     c.u8()?;
     c.align(4);
     unity::end(&c, object, TILE_SCRIPT)?;
-    if key.is_empty() || sub < 0 {
+    if !is_safe_segment(&key) || sub < 0 {
         return Err(format!("the tile opens {key:?} #{sub}"));
     }
     Ok(TileFields {
@@ -160,8 +161,7 @@ pub fn addressable(key: &str) -> Option<&str> {
         .or_else(|| file.strip_suffix(".png"))?;
     let valid = !chapter.is_empty()
         && chapter.bytes().all(|b| b.is_ascii_digit())
-        && !id.is_empty()
-        && !id.contains('/');
+        && is_safe_segment(id);
     valid.then_some(id)
 }
 
@@ -201,7 +201,7 @@ fn call_at(scene: &[u8], at: usize) -> Result<Call, String> {
     let _int = c.i32()?;
     let _float = c.f32()?;
     let id = c.string()?;
-    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+    if !is_safe_segment(&id) || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("not a collection id".into());
     }
     Ok(Call {

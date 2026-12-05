@@ -142,9 +142,12 @@ fn read_body(body: &[u8], nodes: &[Node]) -> Option<Texture> {
     }
     let raw = if stream_size > 0 {
         let node_name = path.rsplit('/').next().unwrap_or("");
+        if node_name.is_empty() {
+            return None;
+        }
         let node = nodes
             .iter()
-            .find(|n| n.name == node_name || n.name.ends_with(node_name))?;
+            .find(|n| n.name == node_name || n.name.rsplit('/').next() == Some(node_name))?;
         let end = stream_off.checked_add(stream_size)?;
         node.bytes.get(stream_off..end)?
     } else if !inline.is_empty() {

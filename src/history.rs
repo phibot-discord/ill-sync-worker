@@ -199,6 +199,9 @@ pub fn insert(
                         let in_current = song["current"]
                             .as_array()
                             .is_some_and(|c| c.iter().any(|v| v == next.as_str()));
+                        if !song["eras"].is_array() {
+                            song["eras"] = json!([]);
+                        }
                         let eras = song["eras"].as_array_mut().expect("eras is an array");
                         let spot = if in_current {
                             0

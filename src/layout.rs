@@ -56,18 +56,19 @@ pub fn write_info_tsv(output: &Path) -> Result<usize, String> {
         let mut charters = Vec::new();
         for level in LEVELS {
             let entry = &song["levels"][level];
-            diffs.push(fmt_diff(&entry["difficulty"]));
-            charters.push(text(&entry["charter"]));
+            diffs.push(tsv_cell(&fmt_diff(&entry["difficulty"])));
+            charters.push(tsv_cell(&text(&entry["charter"])));
         }
+        let clean_id = tsv_cell(id);
         info.push_str(&format!(
-            "{id}\t{}\t{}\t{}\t{}\t{}\n",
-            lang(&song["name"]),
-            text(&song["composer"]),
-            text(&song["illustrator"]),
+            "{clean_id}\t{}\t{}\t{}\t{}\t{}\n",
+            tsv_cell(&lang(&song["name"])),
+            tsv_cell(&text(&song["composer"])),
+            tsv_cell(&text(&song["illustrator"])),
             diffs.join("\t"),
             charters.join("\t"),
         ));
-        difficulty.push_str(&format!("{id}\t{}\n", diffs.join("\t")));
+        difficulty.push_str(&format!("{clean_id}\t{}\n", diffs.join("\t")));
         count += 1;
     }
     let dir = output.join("info");
@@ -117,6 +118,10 @@ pub(crate) fn fmt_diff(v: &Value) -> String {
     }
 }
 
+fn tsv_cell(value: &str) -> String {
+    value.replace(['\t', '\r', '\n'], " ")
+}
+
 pub(crate) fn walk(
     dir: &Path,
     f: &mut dyn FnMut(&Path) -> Result<(), String>,
@@ -129,7 +134,8 @@ pub(crate) fn walk(
         for ent in fs::read_dir(&cur).map_err(|e| e.to_string())? {
             let ent = ent.map_err(|e| e.to_string())?;
             let path = ent.path();
-            if path.is_dir() {
+            let ft = ent.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
                 stack.push(path);
             } else {
                 f(&path)?;

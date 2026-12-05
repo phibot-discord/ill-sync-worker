@@ -44,7 +44,7 @@ pub fn parse(file: &[u8]) -> Result<Serialized, String> {
     if !(0..=10_000).contains(&count) {
         return Err(format!("external file count {count}"));
     }
-    let mut externals = Vec::with_capacity(count as usize);
+    let mut externals = Vec::with_capacity((count as usize).min(file.len() / 22));
     for _ in 0..count {
         let _empty = cstr(file, &mut r)?;
         let _guid = r.bytes(16)?;
@@ -113,20 +113,21 @@ fn read_objects(file: &[u8]) -> Result<(Vec<AssetObject>, Cursor<'_>, u32), Stri
     if !(0..=1_000_000).contains(&object_count) {
         return Err(format!("object count {object_count}"));
     }
-    let mut out = Vec::with_capacity(object_count as usize);
+    let mut out = Vec::with_capacity((object_count as usize).min(file.len() / 16));
     for _ in 0..object_count {
         r.align(4);
         let path_id = r.i64()?;
         let relative = if version >= 22 {
-            r.u64()? as usize
+            usize::try_from(r.u64()?).map_err(|_| "object offset")?
         } else {
             r.u32()? as usize
         };
         let start = relative.checked_add(data_offset).ok_or("object offset")?;
         let size = r.u32()? as usize;
         let type_id = r.i32()?;
-        let class_id = *class_ids
-            .get(type_id as usize)
+        let class_id = *usize::try_from(type_id)
+            .ok()
+            .and_then(|i| class_ids.get(i))
             .ok_or("type id out of range")?;
         out.push(AssetObject {
             path_id,
@@ -144,8 +145,11 @@ fn skip_type_tree(r: &mut Cursor, version: u32) -> Result<(), String> {
     if nodes < 0 || string_size < 0 {
         return Err("bad type tree".into());
     }
-    let node_bytes = 24 + if version >= 19 { 8 } else { 0 };
-    let _ = r.bytes(nodes as usize * node_bytes)?;
+    let node_bytes = 24usize + if version >= 19 { 8 } else { 0 };
+    let total_nodes = (nodes as usize)
+        .checked_mul(node_bytes)
+        .ok_or("bad type tree")?;
+    let _ = r.bytes(total_nodes)?;
     let _ = r.bytes(string_size as usize)?;
     Ok(())
 }

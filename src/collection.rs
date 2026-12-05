@@ -1,4 +1,5 @@
 use crate::cursor::Cursor;
+use crate::files::is_safe_segment;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -105,7 +106,7 @@ fn item_at(data: &[u8], pos: usize) -> Result<(Item, usize), String> {
     let sub = c.i32()?;
     let _code = text(&mut c, 64)?;
     let title = five(&mut c, 400)?;
-    if key.is_empty()
+    if !is_safe_segment(&key)
         || !key.bytes().all(|b| b.is_ascii_graphic())
         || !(0..=100).contains(&sub)
         || !(-1..=20).contains(&kind)
@@ -133,8 +134,11 @@ pub fn parse_items(level0: &[u8]) -> Result<Vec<Item>, String> {
         if !(50..=5000).contains(&count) {
             continue;
         }
+        let Ok((first, mut pos)) = item_at(level0, start) else {
+            continue;
+        };
         let mut items = Vec::with_capacity(count as usize);
-        let mut pos = start;
+        items.push(first);
         while items.len() < count as usize {
             let Ok((item, next)) = item_at(level0, pos) else {
                 break;
@@ -389,12 +393,12 @@ fn chapter_for(item: &Item, chapters: &[Chapter]) -> Option<usize> {
             return Some(at);
         }
     }
-    let index = item.song.abs();
+    let index = item.song.checked_abs()?;
     chapters
         .iter()
         .enumerate()
         .filter(|(_, c)| c.holds(index))
-        .min_by_key(|(_, c)| c.to - c.from)
+        .min_by_key(|(_, c)| i64::from(c.to) - i64::from(c.from))
         .map(|(at, _)| at)
 }
 

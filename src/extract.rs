@@ -166,7 +166,8 @@ fn export_pv(
             group: group.clone(),
             clip,
         };
-        files::write_and_keep(output.join(entry.file()), mp4, written)?;
+        let dest = files::safe_join(output, &entry.file())?;
+        files::write_and_keep(dest, mp4, written)?;
         entries.push(entry);
     }
     let mut ids = HashSet::new();
@@ -276,13 +277,21 @@ fn export_collection_art(
     }
     for art in &shown {
         let (png, jpg) = &images[&art.id];
-        files::write_and_keep(output.join(collection_art::png_file(&art.id)), png, written)?;
-        files::write_and_keep(output.join(collection_art::jpg_file(&art.id)), jpg, written)?;
+        files::write_and_keep(
+            files::safe_join(output, &collection_art::png_file(&art.id))?,
+            png,
+            written,
+        )?;
+        files::write_and_keep(
+            files::safe_join(output, &collection_art::jpg_file(&art.id))?,
+            jpg,
+            written,
+        )?;
     }
     for tile in entries.iter().filter_map(|e| e.tile.as_ref()) {
         if let Some(png) = tile_pngs.get(&tile.id) {
             files::write_and_keep(
-                output.join(collection_art::tile_file(&tile.id)),
+                files::safe_join(output, &collection_art::tile_file(&tile.id))?,
                 png,
                 written,
             )?;
@@ -424,7 +433,7 @@ pub fn export(
     write_json(&info.join("songs.json"), &gameinfo::songs_json(&songs))?;
     write_json(&info.join("tips.json"), &gameinfo::tips_json(&tips))?;
     let tips_manifest = output.join(gameinfo::TIPS_MANIFEST);
-    if let Some(dir) = tips_manifest.parent() {
+    if let Some(dir) = tips_manifest.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     write_json(&tips_manifest, &gameinfo::tip_lists_json(&tip_lists))?;
@@ -472,7 +481,7 @@ pub fn export(
         let bytes = read_zip(zip, &job.zip_path).map_err(ctx)?;
         let nodes = unityfs::decode(&bytes).map_err(ctx)?;
         drop(bytes);
-        let dest = output.join(layout::output_path(&job.want));
+        let dest = files::safe_join(output, &layout::output_path(&job.want)).map_err(ctx)?;
         let mut paths = vec![dest.clone()];
         match &job.want {
             Want::Chart { folder, diff } => {
@@ -718,16 +727,23 @@ fn read_parts(zip: &mut ZipArchive<File>, parts: &[&String]) -> Result<Vec<u8>, 
 fn split_ord(name: &str) -> u32 {
     name.rsplit_once(".split")
         .and_then(|(_, n)| n.parse::<u32>().ok())
-        .map(|n| n + 1)
+        .map(|n| n.checked_add(1).unwrap_or(u32::MAX))
         .unwrap_or(0)
 }
 
+const MAX_ZIP_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub fn read_zip(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>, String> {
-    let mut file = zip
+    let file = zip
         .by_name(name)
         .map_err(|e| format!("missing {name}: {e}"))?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    file.take(MAX_ZIP_ENTRY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err(format!("{name}: exceeds {MAX_ZIP_ENTRY_BYTES} byte limit"));
+    }
     Ok(buf)
 }
 
@@ -809,10 +825,14 @@ pub fn carve_chart(nodes: &[unityfs::Node]) -> Result<(Vec<u8>, NoteCounts), Str
                 let end = stream.byte_offset();
                 return Ok((slice[..end].to_vec(), line_counts(&lines)));
             }
-            let end = json_end(slice)?;
-            let value: Value = serde_json::from_slice(&slice[..end]).map_err(|e| e.to_string())?;
+            let Ok(end) = json_end(slice) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&slice[..end]) else {
+                continue;
+            };
             if value.get("judgeLineList").is_none() {
-                break;
+                continue;
             }
             return Ok((slice[..end].to_vec(), count_notes(&value)));
         }

@@ -1,4 +1,6 @@
 use crate::cursor::Cursor;
+use crate::files::is_safe_segment;
+use crate::layout::song_id;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -150,7 +152,7 @@ fn parse_one(data: &[u8], at: usize) -> Result<(Song, usize), String> {
     let mut c = Cursor::new(data);
     c.seek(at)?;
     let id = c.string()?;
-    if id.is_empty() || id.len() > 400 || id.chars().any(|ch| ch.is_control()) {
+    if !is_safe_segment(&id) || !is_safe_segment(song_id(&id)) || id.len() > 400 {
         return Err("bad id".into());
     }
     let mut names = Vec::new();

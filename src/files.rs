@@ -1,6 +1,82 @@
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A single safe filename/directory component with no separators, traversal, or control characters
+pub fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains(['/', '\\', '\0'])
+        && !s.chars().any(|c| c.is_control())
+}
+
+/// Join a relative path made solely of normal components onto `root`
+pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = Path::new(rel);
+    let mut has_any = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(format!("non-utf8 path segment in {rel:?}"));
+                };
+                if !is_safe_segment(s) {
+                    return Err(format!("unsafe path segment {s:?} in {rel:?}"));
+                }
+                has_any = true;
+            }
+            _ => return Err(format!("unsafe relative path {rel:?}")),
+        }
+    }
+    if !has_any {
+        return Err("empty relative path".into());
+    }
+    Ok(root.join(p))
+}
+
+fn create_sibling_tmp(parent: &Path, name: &str, tag: &str) -> Result<(PathBuf, fs::File), String> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{pid}.{seq}.{tag}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("{}: {err}", tmp.display())),
+        }
+    }
+    Err(format!("could not create temporary file in {}", parent.display()))
+}
+
+/// Write `bytes` atomically via a sibling temporary file + rename so readers and hard-linked
+/// destinations never observe half-written or mutated-in-place contents
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: no file name", path.display()))?;
+    let (tmp, mut file) = create_sibling_tmp(parent, name, "tmp")?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(())
+}
 
 /// Write `bytes` unless the file already holds exactly them. Unchanged outputs keep their mtime, so the
 /// rsync mirror skips them. Returns whether the file was written
@@ -12,10 +88,8 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
         {
             return Ok(false);
         }
-    } else if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_atomic(path, bytes)?;
     Ok(true)
 }
 
@@ -41,13 +115,20 @@ pub fn link_or_copy(src: &Path, dest: &Path) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("{}: no file name", dest.display()))?;
-    let parent = dest.parent().unwrap_or(Path::new("."));
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     // Link under a temporary name and rename it over `dest`, so `dest` never goes missing
-    let tmp = parent.join(format!(".{name}.link"));
+    let tmp = parent.join(format!(".{name}.{}.link", std::process::id()));
     let _ = fs::remove_file(&tmp);
     if fs::hard_link(src, &tmp).is_ok() {
-        return fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()));
+        if let Err(err) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: {err}", dest.display()));
+        }
+        return Ok(());
     }
     let same_len = match (fs::metadata(src), fs::metadata(dest)) {
         (Ok(a), Ok(b)) => a.len() == b.len(),
@@ -60,9 +141,19 @@ pub fn link_or_copy(src: &Path, dest: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    fs::copy(src, dest)
-        .map(|_| ())
-        .map_err(|e| format!("{}: {e}", dest.display()))
+    let (copy_tmp, mut out) = create_sibling_tmp(parent, name, "copy")?;
+    let mut input = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if let Err(err) = std::io::copy(&mut input, &mut out) {
+        drop(out);
+        let _ = fs::remove_file(&copy_tmp);
+        return Err(format!("{}: {err}", dest.display()));
+    }
+    drop(out);
+    if let Err(err) = fs::rename(&copy_tmp, dest) {
+        let _ = fs::remove_file(&copy_tmp);
+        return Err(format!("{}: {err}", dest.display()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -89,8 +180,10 @@ pub fn prune(dir: &Path, keep: &HashSet<PathBuf>) -> Result<usize, String> {
     let mut i = 0;
     while i < dirs.len() {
         for ent in fs::read_dir(&dirs[i]).map_err(|e| e.to_string())? {
-            let path = ent.map_err(|e| e.to_string())?.path();
-            if path.is_dir() {
+            let ent = ent.map_err(|e| e.to_string())?;
+            let path = ent.path();
+            let ft = ent.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
                 dirs.push(path);
             } else if !keep.contains(&path) {
                 fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;

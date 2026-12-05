@@ -1,4 +1,5 @@
 use crate::extract;
+use crate::files;
 use crate::layout::{should_skip, write_info_tsv};
 use crate::par;
 use crate::pez::pack_all;
@@ -195,48 +196,49 @@ fn run(paths: &Paths, apk: &Apk, state: &mut State) -> Result<(), String> {
     // Publishing is the last step; find missing credentials before spending minutes on the APK
     publish::check_env()?;
     let mut notes = Vec::new();
-    let code_of = |code: &str| code.parse::<u64>().unwrap_or(u64::MAX);
-    let mut older: Vec<Pending> = state
-        .pending
-        .iter()
-        .filter(|p| code_of(&p.code) < code_of(&apk.version_code))
-        .cloned()
-        .collect();
-    older.sort_by_key(|p| code_of(&p.code));
-    for build in older {
-        eprintln!(
-            "pending: {} ({}) first, from {}",
-            build.name, build.code, build.apk
-        );
-        match publish_build(
-            paths,
-            Path::new(&build.apk),
-            &build.code,
-            &build.name,
-            state,
-            &enter,
-        ) {
-            Ok(()) => {
-                state.pending.retain(|p| p.code != build.code);
-                eprintln!("pending: published {} ({})", build.name, build.code);
-            }
-            Err(err) => {
-                let tries = build.attempts + 1;
-                if tries < PENDING_ATTEMPTS {
-                    if let Some(p) = state.pending.iter_mut().find(|p| p.code == build.code) {
-                        p.attempts = tries;
-                    }
-                    write_state(paths, state)?;
-                    return Err(format!("pending {} ({}): {err}", build.name, build.code));
+    if let Ok(target_code) = apk.version_code.parse::<u64>() {
+        let mut older: Vec<Pending> = state
+            .pending
+            .iter()
+            .filter(|p| p.code.parse::<u64>().is_ok_and(|c| c < target_code))
+            .cloned()
+            .collect();
+        older.sort_by_key(|p| p.code.parse::<u64>().unwrap_or(u64::MAX));
+        for build in older {
+            eprintln!(
+                "pending: {} ({}) first, from {}",
+                build.name, build.code, build.apk
+            );
+            match publish_build(
+                paths,
+                Path::new(&build.apk),
+                &build.code,
+                &build.name,
+                state,
+                &enter,
+            ) {
+                Ok(()) => {
+                    state.pending.retain(|p| p.code != build.code);
+                    eprintln!("pending: published {} ({})", build.name, build.code);
                 }
-                state.pending.retain(|p| p.code != build.code);
-                notes.push(format!(
-                    "gave up on {} ({}) after {tries} runs: {err}; its APK stays at {}",
-                    build.name, build.code, build.apk
-                ));
+                Err(err) => {
+                    let tries = build.attempts + 1;
+                    if tries < PENDING_ATTEMPTS {
+                        if let Some(p) = state.pending.iter_mut().find(|p| p.code == build.code) {
+                            p.attempts = tries;
+                        }
+                        write_state(paths, state)?;
+                        return Err(format!("pending {} ({}): {err}", build.name, build.code));
+                    }
+                    state.pending.retain(|p| p.code != build.code);
+                    notes.push(format!(
+                        "gave up on {} ({}) after {tries} runs: {err}; its APK stays at {}",
+                        build.name, build.code, build.apk
+                    ));
+                }
             }
+            write_state(paths, state)?;
         }
-        write_state(paths, state)?;
     }
     enter(state, "download")?;
     let apk_path = paths.root.join("apk/game.apk");
@@ -254,6 +256,7 @@ fn run(paths: &Paths, apk: &Apk, state: &mut State) -> Result<(), String> {
         state,
         &enter,
     )?;
+    state.pending.retain(|p| p.code != apk.version_code);
     state.warnings.extend(notes);
     eprintln!("[{:>6.1}s] done", started.elapsed().as_secs_f64());
     Ok(())
@@ -337,8 +340,17 @@ fn archive_apk(paths: &Paths, version_name: &str, version_code: &str) -> Option<
         return Some(plain);
     }
     let dest = if plain.exists() { coded } else { plain };
-    let kept = fs::create_dir_all(&dir)
-        .and_then(|()| fs::hard_link(&apk, &dest).or_else(|_| fs::copy(&apk, &dest).map(|_| ())));
+    let kept = fs::create_dir_all(&dir).and_then(|()| {
+        fs::hard_link(&apk, &dest).or_else(|_| {
+            let tmp = dest.with_extension(format!("apk.{}.tmp", std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            let res = fs::copy(&apk, &tmp).and_then(|_| fs::rename(&tmp, &dest));
+            if res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            res
+        })
+    });
     match kept {
         Ok(()) => {
             eprintln!("archive: kept {version_name} as {}", dest.display());
@@ -365,11 +377,27 @@ fn is_zip(path: &Path) -> bool {
         .is_some()
 }
 
+#[cfg(test)]
+fn is_test_loopback_http(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        && url.len() <= 4096
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+#[cfg(not(test))]
+fn is_test_loopback_http(_url: &str) -> bool {
+    false
+}
+
 /// Download into `game.apk.part`, resuming after drops and stalls, and rename it into place only once
 /// it opens as a zip. `part.txt` records which version the partial file belongs to. Retries wait
 /// `pause` doubled per attempt, at most a minute
 fn download(url: &str, dest: &Path, version_code: &str, pause: Duration) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
+    let loopback_http = is_test_loopback_http(url);
+    if !loopback_http {
+        taptap::validate_download_url(url)?;
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let stamp = dest.with_file_name("version.txt");
@@ -385,7 +413,7 @@ fn download(url: &str, dest: &Path, version_code: &str, pause: Duration) -> Resu
     let part_stamp = dest.with_file_name("part.txt");
     if !stamped(&part_stamp) {
         let _ = fs::remove_file(&part);
-        fs::write(&part_stamp, version_code).map_err(|e| e.to_string())?;
+        files::write_atomic(&part_stamp, version_code.as_bytes())?;
     }
     let mut last_error = String::new();
     for attempt in 0..DOWNLOAD_ATTEMPTS {
@@ -395,10 +423,21 @@ fn download(url: &str, dest: &Path, version_code: &str, pause: Duration) -> Resu
         if attempt > 0 {
             std::thread::sleep((pause * (1 << attempt)).min(Duration::from_secs(60)));
         }
+        let proto = if loopback_http { "=http,https" } else { "=https" };
         // Abort when slower than 64 KiB/s for a minute; the next attempt resumes with -C -
         let out = Command::new("curl")
             .args([
-                "-fsSL",
+                "-fsSLg",
+                "--proto",
+                proto,
+                "--proto-redir",
+                proto,
+                "--max-redirs",
+                "10",
+                "--max-filesize",
+                "4294967296",
+                "--max-time",
+                "1800",
                 "--connect-timeout",
                 "30",
                 "--speed-limit",
@@ -408,6 +447,7 @@ fn download(url: &str, dest: &Path, version_code: &str, pause: Duration) -> Resu
             ])
             .args(["-C", "-", "-w", "%{http_code}", "-o"])
             .arg(&part)
+            .arg("--")
             .arg(url)
             .output()
             .map_err(|e| e.to_string())?;
@@ -434,8 +474,9 @@ fn download(url: &str, dest: &Path, version_code: &str, pause: Duration) -> Resu
             last_error
         });
     }
+    let _ = fs::remove_file(&stamp);
     fs::rename(&part, dest).map_err(|e| e.to_string())?;
-    fs::write(&stamp, version_code).map_err(|e| e.to_string())?;
+    files::write_atomic(&stamp, version_code.as_bytes())?;
     let _ = fs::remove_file(&part_stamp);
     Ok(())
 }

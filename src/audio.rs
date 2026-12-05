@@ -539,8 +539,9 @@ fn read_fsb(bytes: &[u8]) -> Result<Sample<'_>, String> {
         next = (raw & 1) as u64;
         let size = ((raw >> 1) & 0x00ff_ffff) as usize;
         let kind = (raw >> 25) & 0x7f;
-        let chunk = bytes.get(at..at + size).ok_or("fsb chunk body")?;
-        at += size;
+        let end = at.checked_add(size).ok_or("fsb chunk body")?;
+        let chunk = bytes.get(at..end).ok_or("fsb chunk body")?;
+        at = end;
         if kind == 2 && chunk.len() >= 4 {
             rate = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
         }
@@ -558,8 +559,11 @@ fn read_fsb(bytes: &[u8]) -> Result<Sample<'_>, String> {
     if rate == 0 {
         return Err(format!("unknown fsb frequency id {freq_id}"));
     }
-    let fixed = if version == 0 { 64 } else { 60 };
-    let start = fixed + header_size + name_size;
+    let fixed = if version == 0 { 64usize } else { 60usize };
+    let start = fixed
+        .checked_add(header_size)
+        .and_then(|v| v.checked_add(name_size))
+        .ok_or("fsb audio")?;
     Ok(Sample {
         channels,
         rate,

@@ -1,8 +1,11 @@
 use crate::collection_art;
-use crate::layout::LEVELS;
+use crate::files::is_safe_segment;
+use crate::layout::{song_id, LEVELS};
 use crate::pv;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+
+const MAX_CATALOG_ITEMS: usize = 1_000_000;
 
 const DEFAULT_JACKET_LEVELS: [&str; 4] = ["IN", "HD", "EZ", "AT"];
 
@@ -86,8 +89,9 @@ pub fn locate<T>(
         } else {
             continue;
         };
-        let internal = internals
-            .get(bundle_entry[0] as usize)
+        let internal = usize::try_from(bundle_entry[0])
+            .ok()
+            .and_then(|idx| internals.get(idx))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if internal.is_empty() {
@@ -139,6 +143,9 @@ fn default_jackets(jobs: &[BundleJob]) -> Vec<BundleJob> {
 fn classify(key: &str) -> Option<Want> {
     if let Some(rest) = key.strip_prefix("Assets/Tracks/") {
         let (folder, file) = rest.rsplit_once('/')?;
+        if !is_safe_segment(folder) || !is_safe_segment(song_id(folder)) {
+            return None;
+        }
         if let Some(diff) = file
             .strip_prefix("Chart_")
             .and_then(|s| s.strip_suffix(".json"))
@@ -176,7 +183,7 @@ fn classify(key: &str) -> Option<Want> {
         return None;
     }
     if let Some(name) = key.strip_prefix("avatar.") {
-        if !name.is_empty() && !name.contains('/') {
+        if is_safe_segment(name) {
             return Some(Want::Avatar {
                 name: name.to_string(),
             });
@@ -220,26 +227,28 @@ fn parse_keys(keys: &[u8]) -> Result<Vec<(i32, String)>, String> {
         return Err("empty key blob".into());
     }
     let count = i32::from_le_bytes(keys[0..4].try_into().unwrap());
-    if count < 0 {
+    if count < 0 || count as usize > MAX_CATALOG_ITEMS {
         return Err("bad key count".into());
     }
-    let mut i = 4;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut i = 4usize;
+    let mut out = Vec::with_capacity((count as usize).min(keys.len() / 5));
     for _ in 0..count {
-        let off = i as i32;
+        let off = i32::try_from(i).map_err(|_| "key offset overflow")?;
         let kind = *keys.get(i).ok_or("truncated key")?;
         i += 1;
         match kind {
             0 | 1 => {
+                let len_end = i.checked_add(4).ok_or("truncated key")?;
                 let len = u32::from_le_bytes(
-                    keys.get(i..i + 4)
+                    keys.get(i..len_end)
                         .ok_or("truncated key")?
                         .try_into()
                         .unwrap(),
                 ) as usize;
-                i += 4;
-                let raw = keys.get(i..i + len).ok_or("truncated key string")?;
-                i += len;
+                i = len_end;
+                let str_end = i.checked_add(len).ok_or("truncated key string")?;
+                let raw = keys.get(i..str_end).ok_or("truncated key string")?;
+                i = str_end;
                 let text = if kind == 0 {
                     String::from_utf8_lossy(raw).into_owned()
                 } else {
@@ -252,7 +261,11 @@ fn parse_keys(keys: &[u8]) -> Result<Vec<(i32, String)>, String> {
                 out.push((off, text));
             }
             4 => {
-                i += 4;
+                let next = i.checked_add(4).ok_or("truncated key")?;
+                if next > keys.len() {
+                    return Err("truncated key".into());
+                }
+                i = next;
             }
             other => return Err(format!("unknown addressable key type {other}")),
         }
@@ -265,18 +278,23 @@ type Buckets = (Vec<(String, i32)>, Vec<i32>);
 
 fn parse_buckets(buckets: &[u8], keys: &[(i32, String)]) -> Result<Buckets, String> {
     let count = i32::from_le_bytes(buckets.get(0..4).ok_or("buckets")?.try_into().unwrap());
-    let mut i = 4;
+    if count < 0 || count as usize > MAX_CATALOG_ITEMS {
+        return Err("bad bucket count".into());
+    }
+    let mut i = 4usize;
     let mut map = std::collections::HashMap::new();
     for (off, text) in keys {
         map.insert(*off, text.clone());
     }
     let mut out = Vec::new();
-    let mut firsts = Vec::new();
+    let mut firsts = Vec::with_capacity((count as usize).min(buckets.len() / 8));
     for _ in 0..count {
-        let off = i32::from_le_bytes(buckets.get(i..i + 4).ok_or("bucket")?.try_into().unwrap());
-        i += 4;
-        let n = i32::from_le_bytes(buckets.get(i..i + 4).ok_or("bucket")?.try_into().unwrap());
-        i += 4;
+        let off_end = i.checked_add(4).ok_or("bucket")?;
+        let off = i32::from_le_bytes(buckets.get(i..off_end).ok_or("bucket")?.try_into().unwrap());
+        i = off_end;
+        let n_end = i.checked_add(4).ok_or("bucket")?;
+        let n = i32::from_le_bytes(buckets.get(i..n_end).ok_or("bucket")?.try_into().unwrap());
+        i = n_end;
         if n < 0 {
             return Err("bad bucket".into());
         }
@@ -284,14 +302,20 @@ fn parse_buckets(buckets: &[u8], keys: &[(i32, String)]) -> Result<Buckets, Stri
             firsts.push(-1);
             continue;
         } else {
+            let idx_end = i.checked_add(4).ok_or("bucket idx")?;
             let idx = i32::from_le_bytes(
                 buckets
-                    .get(i..i + 4)
+                    .get(i..idx_end)
                     .ok_or("bucket idx")?
                     .try_into()
                     .unwrap(),
             );
-            i += 4 * n as usize;
+            let skip = (n as usize).checked_mul(4).ok_or("bucket overflow")?;
+            let next = i.checked_add(skip).ok_or("bucket overflow")?;
+            if next > buckets.len() {
+                return Err("truncated bucket".into());
+            }
+            i = next;
             idx
         };
         firsts.push(first);
@@ -303,8 +327,13 @@ fn parse_buckets(buckets: &[u8], keys: &[(i32, String)]) -> Result<Buckets, Stri
 }
 
 fn read_entry(entries: &[u8], index: i32) -> Result<[i32; 7], String> {
-    let at = 4 + index as usize * 28;
-    let raw = entries.get(at..at + 28).ok_or("entry index")?;
+    let idx = usize::try_from(index).map_err(|_| "entry index")?;
+    let at = idx
+        .checked_mul(28)
+        .and_then(|v| v.checked_add(4))
+        .ok_or("entry index")?;
+    let end = at.checked_add(28).ok_or("entry index")?;
+    let raw = entries.get(at..end).ok_or("entry index")?;
     let mut nums = [0i32; 7];
     for (i, chunk) in raw.chunks_exact(4).enumerate() {
         nums[i] = i32::from_le_bytes(chunk.try_into().unwrap());

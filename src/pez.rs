@@ -23,6 +23,14 @@ pub fn info_text(
     illustrator: &str,
     charter: &str,
 ) -> String {
+    let clean = |s: &str| s.replace(['\r', '\n'], " ");
+    let id = clean(id);
+    let name = clean(name);
+    let level = clean(level);
+    let difficulty = clean(difficulty);
+    let composer = clean(composer);
+    let illustrator = clean(illustrator);
+    let charter = clean(charter);
     format!(
         "#\nName: {name}\nSong: {id}.ogg\nPicture: {id}.png\nChart: {id}.json\nLevel: {level} Lv.{difficulty}\nComposer: {composer}\nIllustrator: {illustrator}\nCharter: {charter}"
     )
@@ -196,6 +204,9 @@ pub fn pack_all(output: &Path) -> Result<usize, String> {
         || Ok(()),
         |_, _, song| {
             let id = &song.id;
+            if !files::is_safe_segment(id) {
+                return Err(format!("unsafe song id {id:?}"));
+            }
             let picture_path = output.join(format!("illustrationLowRes/{id}.png"));
             let song_path = output.join(format!("music/{id}.ogg"));
             if !picture_path.is_file() || !song_path.is_file() {
@@ -207,13 +218,17 @@ pub fn pack_all(output: &Path) -> Result<usize, String> {
                 Ok(dir) => dir
                     .filter_map(|entry| {
                         let name = entry.ok()?.file_name().into_string().ok()?;
-                        Some(name.strip_suffix(".json")?.to_string())
+                        let level = name.strip_suffix(".json")?;
+                        files::is_safe_segment(level).then(|| level.to_string())
                     })
                     .collect(),
                 Err(_) => return Ok(()),
             };
             levels.sort();
             for level in &levels {
+                if !files::is_safe_segment(level) {
+                    continue;
+                }
                 let (difficulty, charter) = match LEVELS.iter().position(|l| l == level) {
                     Some(i) if song.difficulty[i].is_empty() => continue,
                     Some(i) => (song.difficulty[i].as_str(), song.charters[i].as_str()),

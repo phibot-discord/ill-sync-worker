@@ -110,8 +110,10 @@ impl<'a> Assets<'a> {
         if ptr.file == 0 {
             return Ok(file.name);
         }
-        let external = usize::try_from(ptr.file - 1)
-            .ok()
+        let external = ptr
+            .file
+            .checked_sub(1)
+            .and_then(|n| usize::try_from(n).ok())
             .and_then(|n| file.externals.get(n))
             .ok_or_else(|| format!("{} has no external file {}", file.name, ptr.file))?;
         Ok(external.rsplit('/').next().unwrap_or(external))

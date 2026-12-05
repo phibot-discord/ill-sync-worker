@@ -1,12 +1,40 @@
+use phi_unpackd::files;
 use phi_unpackd::job::{self, Paths};
 use phi_unpackd::layout::should_skip;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+static HTTP_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+const MAX_HTTP_INFLIGHT: usize = 8;
+const MAX_BODY_BYTES: usize = 1_048_576;
+
+struct HttpSlot;
+
+impl Drop for HttpSlot {
+    fn drop(&mut self) {
+        HTTP_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_http_slot() -> Option<HttpSlot> {
+    let mut cur = HTTP_INFLIGHT.load(Ordering::Acquire);
+    while cur < MAX_HTTP_INFLIGHT {
+        match HTTP_INFLIGHT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(HttpSlot),
+            Err(next) => cur = next,
+        }
+    }
+    None
+}
 
 /// Clears BUSY when the request thread ends, including by panic
 struct BusyGuard;
@@ -44,7 +72,16 @@ fn main() {
     }
     // --insert-build <apk> <code> <name> [--dry-run]: a build that never got through in order, added to history/ only
     if let Some(at) = args.iter().position(|arg| arg == "--insert-build") {
-        let arg = |n: usize| args.get(at + n).cloned().unwrap_or_default();
+        let (Some(apk), Some(code), Some(name)) =
+            (args.get(at + 1), args.get(at + 2), args.get(at + 3))
+        else {
+            eprintln!("usage: phi-unpackd --insert-build <apk> <code> <name> [--dry-run]");
+            std::process::exit(2);
+        };
+        if !files::is_safe_segment(code) {
+            eprintln!("invalid build code: {code:?}");
+            std::process::exit(2);
+        }
         let paths = Paths::from_env();
         let _lock = match paths.try_lock() {
             Ok(Some(lock)) => lock,
@@ -57,13 +94,14 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let out = paths.root.join("insert").join(arg(2));
-        let done = phi_unpackd::extract::export(arg(1).as_ref(), &out, &arg(2), &arg(3))
+        let out = paths.root.join("insert").join(code);
+        let done = phi_unpackd::extract::export(apk.as_ref(), &out, code, name)
             .and_then(|_| phi_unpackd::layout::write_info_tsv(&out))
             .and_then(|_| phi_unpackd::pez::pack_all(&out))
             .and_then(|_| {
                 phi_unpackd::publish::insert_build(&out, args.iter().any(|a| a == "--dry-run"))
             });
+        let _ = std::fs::remove_dir_all(&out);
         if let Err(err) = done {
             eprintln!("insert failed: {err}");
             std::process::exit(1);
@@ -71,7 +109,16 @@ fn main() {
         return;
     }
     if let Some(at) = args.iter().position(|arg| arg == "--save-table") {
-        let arg = |n: usize| args.get(at + n).cloned().unwrap_or_default();
+        let (Some(apk), Some(code), Some(name)) =
+            (args.get(at + 1), args.get(at + 2), args.get(at + 3))
+        else {
+            eprintln!("usage: phi-unpackd --save-table <apk> <code> <name>");
+            std::process::exit(2);
+        };
+        if !files::is_safe_segment(code) {
+            eprintln!("invalid build code: {code:?}");
+            std::process::exit(2);
+        }
         let paths = Paths::from_env();
         let _lock = match paths.try_lock() {
             Ok(Some(lock)) => lock,
@@ -84,9 +131,10 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let out = paths.root.join("table").join(arg(2));
-        let done = phi_unpackd::extract::export(arg(1).as_ref(), &out, &arg(2), &arg(3))
+        let out = paths.root.join("table").join(code);
+        let done = phi_unpackd::extract::export(apk.as_ref(), &out, code, name)
             .and_then(|_| phi_unpackd::publish::save_table(&out));
+        let _ = std::fs::remove_dir_all(&out);
         if let Err(err) = done {
             eprintln!("save table failed: {err}");
             std::process::exit(1);
@@ -94,7 +142,10 @@ fn main() {
         return;
     }
     if let Some(at) = args.iter().position(|arg| arg == "--history-report") {
-        let out = args.get(at + 1).cloned().unwrap_or_default();
+        let Some(out) = args.get(at + 1) else {
+            eprintln!("usage: phi-unpackd --history-report <dir>");
+            std::process::exit(2);
+        };
         if let Err(err) = phi_unpackd::publish::history_report(out.as_ref()) {
             eprintln!("history report failed: {err}");
             std::process::exit(1);
@@ -104,6 +155,10 @@ fn main() {
     // --extras <apk> <dir>: only the videos, the Collection and its art; touches no UNPACK_ROOT and uploads nothing
     // --same-chart <old> <new>...: each new chart against the old one, "same" or what differs
     if let Some(at) = args.iter().position(|arg| arg == "--same-chart") {
+        if args.len() < at + 3 {
+            eprintln!("usage: phi-unpackd --same-chart <old> <new>...");
+            std::process::exit(2);
+        }
         let read = |p: &String| std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"));
         let old = read(&args[at + 1]);
         for new in &args[at + 2..] {
@@ -203,7 +258,7 @@ fn main() {
     let secret_hash = Sha256::digest(secret.as_bytes());
     let server = Server::http(&listen).expect("bind");
     eprintln!("phi-unpackd listening on {listen}");
-    for mut req in server.incoming_requests() {
+    for req in server.incoming_requests() {
         let path = req.url().split('?').next().unwrap_or("/").to_string();
         let route = match (req.method(), path.as_str()) {
             (Method::Post, "/" | "/unpack") => Route::Unpack,
@@ -228,27 +283,56 @@ fn main() {
             let _ = req.respond(json(200, &status_body()));
             continue;
         }
-        let mut body = String::new();
-        let _ = req.as_reader().take(1_048_576).read_to_string(&mut body);
-        let parsed = match parse_request(&body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let _ = req.respond(json(400, &serde_json::json!({ "error": err }).to_string()));
-                continue;
-            }
-        };
-        // Answer 409 before any TapTap call while a run (or its version check) is in progress
-        if BUSY.swap(true, Ordering::AcqRel) {
-            let _ = req.respond(json(409, r#"{"busy":true}"#));
+        let Some(slot) = try_http_slot() else {
+            let _ = req.respond(json(503, r#"{"error":"too many pending requests"}"#));
             continue;
-        }
-        let guard = BusyGuard;
-        // TapTap lookups and the job itself run off the accept loop, so /status keeps answering
+        };
+        // Read body and run TapTap lookups off the accept loop so slow bodies cannot stall /status
         std::thread::spawn(move || {
-            let _guard = guard;
-            handle_unpack(req, parsed);
+            let _slot = slot;
+            serve_unpack(req);
         });
     }
+}
+
+fn serve_unpack(mut req: Request) {
+    let mut raw = Vec::new();
+    if let Err(err) = req
+        .as_reader()
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+    {
+        let _ = req.respond(json(
+            400,
+            &serde_json::json!({ "error": format!("failed to read body: {err}") }).to_string(),
+        ));
+        return;
+    }
+    if raw.len() > MAX_BODY_BYTES {
+        let _ = req.respond(json(413, r#"{"error":"request body too large"}"#));
+        return;
+    }
+    let body = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = req.respond(json(400, r#"{"error":"body must be valid UTF-8"}"#));
+            return;
+        }
+    };
+    let parsed = match parse_request(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = req.respond(json(400, &serde_json::json!({ "error": err }).to_string()));
+            return;
+        }
+    };
+    // Answer 409 before any TapTap call while a run (or its version check) is in progress
+    if BUSY.swap(true, Ordering::AcqRel) {
+        let _ = req.respond(json(409, r#"{"busy":true}"#));
+        return;
+    }
+    let _guard = BusyGuard;
+    handle_unpack(req, parsed);
 }
 
 enum Route {
@@ -264,8 +348,8 @@ fn parse_request(body: &str) -> Result<Req, String> {
     let map: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(body).map_err(bad)?;
     let req: Req = serde_json::from_value(serde_json::Value::Object(map)).map_err(bad)?;
-    if !req.apk_url.is_empty() && !req.apk_url.starts_with("https://") {
-        return Err("apkUrl must be an https URL".into());
+    if !req.apk_url.is_empty() {
+        phi_unpackd::taptap::validate_download_url(&req.apk_url)?;
     }
     Ok(req)
 }
