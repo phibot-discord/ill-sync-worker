@@ -1,7 +1,7 @@
 use crate::files::{link_or_copy, write_if_changed};
 use crate::layout::list_pngs;
 use crate::par;
-use crate::texture::encode_rgb_png;
+use crate::texture::{encode_rgb_png, encode_rgb_webp};
 use image::imageops::{blur, crop_imm, resize, FilterType};
 use image::RgbImage;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ const BLUR_SIGMA: f32 = 10.0;
 /// quarter-size pass loses: mean abs diff 0.33/255 over 25 jackets, 11x faster
 const BLUR_WORK_EDGE: u32 = 450;
 const BLUR_DIM: f32 = 0.62;
+const WEBP_QUALITY: f32 = 82.0;
 
 /// Derive low-res and blur images for every `illustration/**/*.png` (used when only the full images exist;
 /// extract derives them straight from the decoded texture)
@@ -39,18 +40,20 @@ pub fn make_jackets(output: &Path) -> Result<usize, String> {
 }
 
 /// Write `illustrationLowRes/<name>` (at most 640 px) and `illustrationBlur/<name>` (dimmed 1800 px
-/// cover) from the full image already at `illustration/<name>`, and link all three under `original_ill/`
+/// cover) from the full image already at `illustration/<name>`, link all three under `original_ill/`,
+/// and write pre-encoded WebP siblings under `original_ill/{ill,illLow}/` for browser delivery.
 /// `name` is relative to those directories (`IN/<id>.png` for a per-difficulty jacket), so the levels
 /// of one song never share an output. Returns every path it wrote or linked
 pub fn derive(output: &Path, name: &str, img: &RgbImage) -> Result<Vec<PathBuf>, String> {
     let full = output.join("illustration").join(name);
     let low = output.join("illustrationLowRes").join(name);
     let blurred = output.join("illustrationBlur").join(name);
-    write_if_changed(&low, &encode_rgb_png(&fit_inside(img, LOW_EDGE))?)?;
+    let low_img = fit_inside(img, LOW_EDGE);
+    write_if_changed(&low, &encode_rgb_png(&low_img)?)?;
     let mut cover = blurred_cover(img, BLUR_EDGE);
     dim(&mut cover, BLUR_DIM);
     write_if_changed(&blurred, &encode_rgb_png(&cover)?)?;
-    let mut written = Vec::with_capacity(5);
+    let mut written = Vec::with_capacity(7);
     for (src, web) in [(full, "ill"), (low, "illLow"), (blurred, "illBlur")] {
         let dest = output.join("original_ill").join(web).join(name);
         link_or_copy(&src, &dest)?;
@@ -59,7 +62,18 @@ pub fn derive(output: &Path, name: &str, img: &RgbImage) -> Result<Vec<PathBuf>,
             written.push(src);
         }
     }
+    if let Some(webp) = webp_name(name) {
+        for (source, web) in [(img, "ill"), (&low_img, "illLow")] {
+            let dest = output.join("original_ill").join(web).join(&webp);
+            write_if_changed(&dest, &encode_rgb_webp(source, WEBP_QUALITY)?)?;
+            written.push(dest);
+        }
+    }
     Ok(written)
+}
+
+fn webp_name(name: &str) -> Option<String> {
+    name.strip_suffix(".png").map(|stem| format!("{stem}.webp"))
 }
 
 fn fit_inside(img: &RgbImage, edge: u32) -> RgbImage {
@@ -94,5 +108,36 @@ fn dim(img: &mut RgbImage, factor: f32) {
     }
     for c in img.iter_mut() {
         *c = table[*c as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn derive_writes_webp_siblings_under_ill_and_ill_low() {
+        let dir = std::env::temp_dir().join(format!("phi-jackets-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let full = dir.join("illustration/IN/Song.png");
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let img = RgbImage::from_fn(32, 18, |x, y| image::Rgb([x as u8, y as u8, 99]));
+        fs::write(&full, encode_rgb_png(&img).unwrap()).unwrap();
+
+        let written = derive(&dir, "IN/Song.png", &img).unwrap();
+        let ill_webp = dir.join("original_ill/ill/IN/Song.webp");
+        let low_webp = dir.join("original_ill/illLow/IN/Song.webp");
+        let blur_webp = dir.join("original_ill/illBlur/IN/Song.webp");
+        assert!(written.contains(&ill_webp));
+        assert!(written.contains(&low_webp));
+        assert!(ill_webp.is_file());
+        assert!(low_webp.is_file());
+        assert!(!blur_webp.exists());
+        let bytes = fs::read(&low_webp).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

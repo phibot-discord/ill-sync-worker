@@ -541,9 +541,14 @@ fn list_prefixes<'a>(uploads: impl IntoIterator<Item = &'a Upload>) -> Vec<Strin
 /// Jackets, avatars, every level's packs (`phira/<LEVEL>/`) and music
 fn assets(output: &Path) -> Vec<Upload> {
     let mut assets = Vec::new();
+    for dir in ["original_ill/ill", "original_ill/illLow"] {
+        assets.extend(collect_media(
+            output.join(dir),
+            dir,
+            &[("png", "image/png"), ("webp", "image/webp")],
+        ));
+    }
     for (dir, key_prefix) in [
-        ("original_ill/ill", "original_ill/ill"),
-        ("original_ill/illLow", "original_ill/illLow"),
         ("original_ill/illBlur", "original_ill/illBlur"),
         ("avatar", "html/avatar"),
         ("phira", "phira"),
@@ -1865,6 +1870,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("phi-assets-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for file in [
+            "original_ill/ill/a.png",
+            "original_ill/ill/a.webp",
+            "original_ill/illLow/IN/a.png",
+            "original_ill/illLow/IN/a.webp",
             "phira/IN/a-IN.pez",
             "phira/SP/a-SP.pez",
             "phira/EZ_Error/b-EZ_Error.pez",
@@ -1881,6 +1890,10 @@ mod tests {
         assert_eq!(
             keys,
             [
+                ("original_ill/ill/a.png", "image/png"),
+                ("original_ill/ill/a.webp", "image/webp"),
+                ("original_ill/illLow/IN/a.png", "image/png"),
+                ("original_ill/illLow/IN/a.webp", "image/webp"),
                 ("html/avatar/x.png", "image/png"),
                 ("phira/EZ_Error/b-EZ_Error.pez", "application/octet-stream"),
                 ("phira/IN/a-IN.pez", "application/octet-stream"),
@@ -1888,7 +1901,7 @@ mod tests {
                 ("music/a.ogg", "audio/ogg"),
             ]
         );
-        for (key, _) in &keys[1..4] {
+        for (key, _) in &keys[5..8] {
             assert_eq!(disposition(key), None, "{key}");
         }
         let _ = fs::remove_dir_all(&dir);

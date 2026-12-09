@@ -62,6 +62,15 @@ pub fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(jpeg)
 }
 
+/// Lossy WebP; the same pixels at the same quality give the same bytes
+pub fn encode_rgb_webp(img: &RgbImage, quality: f32) -> Result<Vec<u8>, String> {
+    let encoded = webp::Encoder::from_rgb(img.as_raw(), img.width(), img.height()).encode(quality);
+    if encoded.is_empty() {
+        return Err("webp encode returned empty output".into());
+    }
+    Ok(encoded.to_vec())
+}
+
 pub struct Texture {
     pub width: u32,
     pub height: u32,
@@ -785,5 +794,24 @@ mod tests {
         assert_eq!(unit_byte(half_to_f32(0x3800)), 128);
         assert_eq!(unit_byte(2.0), 255);
         assert_eq!(unit_byte(-1.0), 0);
+    }
+
+    #[test]
+    fn encodes_deterministic_lossy_webp() {
+        let mut img = RgbImage::new(64, 36);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 4) % 256) as u8,
+                ((y * 7) % 256) as u8,
+                (((x + y) * 3) % 256) as u8,
+            ]);
+        }
+        let a = encode_rgb_webp(&img, 82.0).unwrap();
+        let b = encode_rgb_webp(&img, 82.0).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(&a[0..4], b"RIFF");
+        assert_eq!(&a[8..12], b"WEBP");
+        let png = encode_rgb_png(&img).unwrap();
+        assert!(a.len() < png.len(), "webp {} >= png {}", a.len(), png.len());
     }
 }

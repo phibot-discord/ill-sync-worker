@@ -52,7 +52,7 @@ keep, against R2), `--same-chart <old> <new>…`.
 
 ## Jackets
 
-Every song gets `original_ill/{ill,illLow,illBlur}/<id>.png` from its `Illustration.jpg`.
+Every song gets `original_ill/{ill,illLow,illBlur}/<id>.png` from its `Illustration.jpg`, plus pre-encoded lossy WebP siblings (`original_ill/{ill,illLow}/<id>.webp`) for browser delivery.
 
 A few songs ship one jacket per difficulty instead (`Illustration_EZ.jpg` … `Illustration_AT.jpg`, with a
 `.c9Locked` placeholder where the plain file would be). Those are decoded too, and each level gets the
