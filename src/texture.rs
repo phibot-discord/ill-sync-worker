@@ -164,6 +164,12 @@ fn read_body(body: &[u8], nodes: &[Node]) -> Option<Texture> {
     } else {
         return None;
     };
+    decode_image(format, width as u32, height as u32, raw)
+}
+
+/// One image level in a `TextureFormat` this reads (RGB24, RGBA32, RGBAHalf, ETC, ETC2 RGB and RGBA8), stored as
+/// Unity stores it (bottom row first), decoded to top-down RGB8 or RGBA8
+pub fn decode_image(format: i32, width: u32, height: u32, raw: &[u8]) -> Option<Texture> {
     let (color, pixels) = match format {
         3 => {
             let need = width as usize * height as usize * 3;
@@ -171,7 +177,7 @@ fn read_body(body: &[u8], nodes: &[Node]) -> Option<Texture> {
                 return None;
             }
             let mut pixels = raw[..need].to_vec();
-            flip_rows(&mut pixels, width as u32, height as u32, 3);
+            flip_rows(&mut pixels, width, height, 3);
             (ColorType::Rgb8, pixels)
         }
         4 => {
@@ -180,7 +186,7 @@ fn read_body(body: &[u8], nodes: &[Node]) -> Option<Texture> {
                 return None;
             }
             let mut pixels = raw[..need].to_vec();
-            flip_rows(&mut pixels, width as u32, height as u32, 4);
+            flip_rows(&mut pixels, width, height, 4);
             (ColorType::Rgba8, pixels)
         }
         // RGBAHalf: four 16-bit floats per pixel
@@ -193,26 +199,26 @@ fn read_body(body: &[u8], nodes: &[Node]) -> Option<Texture> {
                 .chunks_exact(2)
                 .map(|h| unit_byte(half_to_f32(u16::from_le_bytes([h[0], h[1]]))))
                 .collect();
-            flip_rows(&mut pixels, width as u32, height as u32, 4);
+            flip_rows(&mut pixels, width, height, 4);
             (ColorType::Rgba8, pixels)
         }
         34 => {
-            let rgb = decode_etc1(raw, width as u32, height as u32).ok()?;
+            let rgb = decode_etc1(raw, width, height).ok()?;
             (ColorType::Rgb8, rgb)
         }
         45 => {
-            let rgb = decode_etc2_color(raw, width as u32, height as u32, false).ok()?;
+            let rgb = decode_etc2_color(raw, width, height, false).ok()?;
             (ColorType::Rgb8, rgb)
         }
         47 => {
-            let rgba = decode_etc2_color(raw, width as u32, height as u32, true).ok()?;
+            let rgba = decode_etc2_color(raw, width, height, true).ok()?;
             (ColorType::Rgba8, rgba)
         }
         _ => return None,
     };
     Some(Texture {
-        width: width as u32,
-        height: height as u32,
+        width,
+        height,
         pixels,
         color,
     })

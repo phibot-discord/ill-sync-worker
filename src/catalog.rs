@@ -102,6 +102,80 @@ pub fn locate<T>(
     Ok(found)
 }
 
+/// Each selected key as the catalog loads it: the asset's internal id (its name in its bundle's container) and every
+/// bundle its dependency key lists, its own first, as paths in the APK
+pub fn assets<T>(
+    catalog: &Value,
+    mut select: impl FnMut(&str) -> Option<T>,
+) -> Result<Vec<(T, String, Vec<String>)>, String> {
+    let loc = find_locator(catalog).ok_or("catalog has no addressable locator")?;
+    let blob = |field: &str| -> Result<Vec<u8>, String> {
+        decode_b64(loc[field].as_str().ok_or_else(|| field.to_string())?)
+    };
+    let (keys, buckets, entries) = (
+        blob("m_KeyDataString")?,
+        blob("m_BucketDataString")?,
+        blob("m_EntryDataString")?,
+    );
+    let internals = loc["m_InternalIds"].as_array().ok_or("m_InternalIds")?;
+    let internal = |index: i32| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| internals.get(i))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let (key_entry, _) = parse_buckets(&buckets, &parse_keys(&keys)?)?;
+    let lists = bucket_lists(&buckets)?;
+    let mut found = Vec::new();
+    for (key, entry_index) in key_entry {
+        let Some(want) = select(&key) else { continue };
+        let entry = read_entry(&entries, entry_index)?;
+        let mut bundles = Vec::new();
+        if entry[2] >= 0 {
+            let list = lists
+                .get(entry[2] as usize)
+                .ok_or_else(|| format!("{key}: dependency key index {}", entry[2]))?;
+            for &index in list {
+                bundles.push(bundle_zip_path(internal(read_entry(&entries, index)?[0])));
+            }
+        }
+        found.push((want, internal(entry[0]).to_string(), bundles));
+    }
+    Ok(found)
+}
+
+/// Every bucket's entry indices, by bucket index
+fn bucket_lists(buckets: &[u8]) -> Result<Vec<Vec<i32>>, String> {
+    let int = |at: usize| -> Result<i32, String> {
+        let end = at.checked_add(4).ok_or("bucket")?;
+        Ok(i32::from_le_bytes(
+            buckets
+                .get(at..end)
+                .ok_or("truncated bucket")?
+                .try_into()
+                .unwrap(),
+        ))
+    };
+    let count = usize::try_from(int(0)?)
+        .ok()
+        .filter(|n| *n <= MAX_CATALOG_ITEMS)
+        .ok_or("bad bucket count")?;
+    let mut at = 4usize;
+    let mut out = Vec::with_capacity(count.min(buckets.len() / 8));
+    for _ in 0..count {
+        let n = usize::try_from(int(at + 4)?).map_err(|_| "bad bucket")?;
+        at += 8;
+        let mut list = Vec::with_capacity(n.min(buckets.len() / 4));
+        for _ in 0..n {
+            list.push(int(at)?);
+            at += 4;
+        }
+        out.push(list);
+    }
+    Ok(out)
+}
+
 /// A song with per-difficulty jackets and no plain `Illustration.jpg` (its base file is a
 /// `.c9Locked` placeholder) still gets the plain jacket the web UI looks up first: its IN jacket,
 /// else the next level in `DEFAULT_JACKET_LEVELS`
@@ -514,6 +588,46 @@ mod tests {
                 level: level.map(String::from),
             },
         }
+    }
+
+    #[test]
+    fn lists_an_assets_bundles_from_the_401_catalog() {
+        let path = "/tmp/catalog.json";
+        if !std::path::Path::new(path).exists() {
+            return;
+        }
+        let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let found = assets(&value, |key| {
+            key.starts_with("LevelMod/").then(|| key.to_string())
+        })
+        .unwrap();
+        assert!(found.len() >= 20, "{}", found.len());
+        for (key, internal, bundles) in &found {
+            assert!(!internal.is_empty(), "{key}");
+            assert!(
+                bundles
+                    .iter()
+                    .all(|b| b.starts_with("assets/aa/") && b.ends_with(".bundle")),
+                "{key}"
+            );
+            let own = locate(&value, |k| (k == key).then_some(())).unwrap();
+            assert_eq!(own.first().map(|(_, b)| b), bundles.first(), "{key}");
+        }
+    }
+
+    #[test]
+    fn reads_every_entry_of_a_bucket() {
+        let mut b = Vec::new();
+        b.extend(2i32.to_le_bytes());
+        for (key, list) in [(4i32, vec![7i32, 8, 9]), (12, vec![])] {
+            b.extend(key.to_le_bytes());
+            b.extend((list.len() as i32).to_le_bytes());
+            for e in list {
+                b.extend(e.to_le_bytes());
+            }
+        }
+        assert_eq!(bucket_lists(&b).unwrap(), vec![vec![7, 8, 9], vec![]]);
+        assert!(bucket_lists(&b[..b.len() - 9]).is_err());
     }
 
     #[test]
